@@ -144,6 +144,17 @@ jobs:
       - name: Download the Java extensions
         run: npm run download:plugins
 
+      # Only for a version of the source that has them ("Hey Gloop" was taken out of main on 2026-12-15, but the release branch
+      # still has it until main is merged in): which steps a build needs follows the source, so this reads it from there.
+      - name: Download and verify what hears "Hey Gloop", when this version has it
+        run: |
+          if jq -e '.scripts["download:wake"]' package.json > /dev/null; then
+            npm run download:wake
+            npm run verify:wake
+          else
+            echo "This version of Seymour has no Hey Gloop files to download."
+          fi
+
       - name: Use the ${{ inputs.cloud }} Seymour Cloud
         env:
           CLOUD: ${{ inputs.cloud }}
@@ -257,7 +268,7 @@ jobs:
 
       - name: Make the draft release
         run: |
-          notes="Built from seymour-desktop commit $SOURCE_SHA, for the $CLOUD Seymour Cloud. A draft: try the installers, then publish it from seymour-desktop's Publish workflow (CONTRIBUTING.md, Making a release)."
+          notes="Built from seymour-desktop commit $SOURCE_SHA, for the $CLOUD Seymour Cloud. A draft: try the installers, publish this release, then run the Publish workflow in seymour-desktop with its tag (CONTRIBUTING.md, Making a release)."
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$TAG" installers/* --clobber --repo "$GITHUB_REPOSITORY"
           elif [ "$PRERELEASE" = true ]; then
