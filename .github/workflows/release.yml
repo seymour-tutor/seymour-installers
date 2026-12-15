@@ -83,8 +83,10 @@ jobs:
             runner: windows-latest
             builder: --win --x64
           # Each architecture is built on its own Mac: native add-ons are per architecture. A named image, not macos-latest.
+          # macos-15 (Apple silicon) was never given a runner in 16 minutes, twice (2026-12-15: "capacity constraints"), so this
+          # one is macos-26; the Intel Mac is a separate image with its own capacity.
           - name: macOS arm64
-            runner: macos-15
+            runner: macos-26
             builder: --mac --arm64
           - name: macOS x64
             runner: macos-15-intel
