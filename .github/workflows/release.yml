@@ -256,16 +256,16 @@ jobs:
       - name: Make the draft release
         run: |
           notes="Built from seymour-desktop commit $SOURCE_SHA, for the $CLOUD Seymour Cloud. A draft: try the installers, then publish it from seymour-desktop's Publish workflow (CONTRIBUTING.md, Making a release)."
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release upload "$TAG" installers/* --clobber
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" installers/* --clobber --repo "$GITHUB_REPOSITORY"
           elif [ "$PRERELEASE" = true ]; then
-            gh release create "$TAG" installers/* --draft --prerelease --verify-tag --title "Seymour $VERSION ($CLOUD)" --notes "$notes"
+            gh release create "$TAG" installers/* --repo "$GITHUB_REPOSITORY" --draft --prerelease --verify-tag --title "Seymour $VERSION ($CLOUD)" --notes "$notes"
           else
-            gh release create "$TAG" installers/* --draft --verify-tag --title "Seymour $VERSION" --notes "$notes"
+            gh release create "$TAG" installers/* --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "Seymour $VERSION" --notes "$notes"
           fi
 
+      # Only once the release has them: after a failure they stay (a day at most), so Re-run failed jobs can use them.
       - name: Delete this run's artifacts
-        if: always()
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' |
             while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > /dev/null; done
