@@ -1,0 +1,271 @@
+name: Release
+
+# Builds Seymour's installers for Windows, macOS (Apple silicon and Intel) and Linux and puts them on a DRAFT release here.
+# This repository is public only so that the builds cost nothing: the source stays in the private seymour-desktop repository,
+# is read with a read-only deploy key, and exists only on the runner while it builds. Nothing here is a student's download:
+# publishing the draft is a separate step, the Publish workflow in seymour-desktop (it holds the keys that sign updates).
+#
+# Run by hand only (Actions > Release > Run workflow). Never on a push or a pull request: runs here are public, and a run
+# that anyone else could start could ask for the deploy key.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: The version being released, X.Y.Z (the same as in seymour-desktop's package.json at the commit below)
+        required: true
+      source_sha:
+        description: The full commit of seymour-desktop's release branch to build (git rev-parse origin/release)
+        required: true
+      cloud:
+        description: Which Seymour Cloud the installers use (an environment in resources/cloud.json); anything but prod makes a pre-release
+        default: prod
+        required: true
+
+# Nothing by default: each job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check the inputs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      prerelease: ${{ steps.check.outputs.prerelease }}
+    steps:
+      - name: Check the inputs and that the version is not released yet
+        id: check
+        env:
+          VERSION: ${{ inputs.version }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          CLOUD: ${{ inputs.cloud }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Free text reaches the jobs that hold the deploy key: only these shapes pass.
+          printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::The version must look like 0.1.2."; exit 1; }
+          printf '%s' "$SOURCE_SHA" | grep -Eq '^[0-9a-f]{40}$' || { echo "::error::The source commit must be the full 40-character commit."; exit 1; }
+          printf '%s' "$CLOUD" | grep -Eq '^[a-z0-9-]+$' || { echo "::error::The cloud must be the name of an environment (letters, digits and dashes)."; exit 1; }
+          tag="v$VERSION"
+          prerelease=false
+          if [ "$CLOUD" != prod ]; then
+            tag="$tag-$CLOUD"
+            prerelease=true
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" > /dev/null 2>&1; then
+            echo "::error::$tag already exists here. To build it again, delete its release and tag first, and raise the version if it was published."
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
+  installers:
+    name: Installers (${{ matrix.name }})
+    needs: check
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    # The deploy key lives in this environment: a run waits here for the owner's approval, and only the main branch may use it.
+    environment: release
+    permissions:
+      contents: read
+      # Installs @seymour-tutor/core from GitHub Packages (the package grants this repository read access).
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows x64
+            runner: windows-latest
+            builder: --win --x64
+          # Each architecture is built on its own Mac: native add-ons are per architecture. A named image, not macos-latest.
+          - name: macOS arm64
+            runner: macos-15
+            builder: --mac --arm64
+          - name: macOS x64
+            runner: macos-15-intel
+            builder: --mac --x64
+          - name: Linux x64
+            runner: ubuntu-latest
+            builder: --linux --x64
+    defaults:
+      run:
+        shell: bash
+        working-directory: source
+    steps:
+      # The only step that gets the deploy key, and it removes the key when it is done (persist-credentials), so nothing the
+      # build runs (npm packages' install scripts included) can read it.
+      - name: Get the source
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: seymour-tutor/seymour-desktop
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ssh-strict: true
+          ref: ${{ inputs.source_sha }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+
+      # The commit must be on the release branch (which only released work is merged into), and the version must be the one asked for.
+      - name: Check the commit and the version
+        env:
+          VERSION: ${{ inputs.version }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          git merge-base --is-ancestor "$SOURCE_SHA" origin/release || { echo "::error::$SOURCE_SHA is not on seymour-desktop's release branch."; exit 1; }
+          for package in package.json applications/electron/package.json extensions/seymour/package.json; do
+            if [ "$(jq -r .version "$package")" != "$VERSION" ]; then
+              echo "::error::$package has version $(jq -r .version "$package"), not $VERSION."
+              exit 1
+            fi
+          done
+
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: source/.nvmrc
+          registry-url: https://npm.pkg.github.com
+          scope: '@seymour-tutor'
+
+      - name: Install the system libraries Theia's native modules need
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxkbfile-dev libsecret-1-dev
+
+      - name: Install dependencies
+        run: npm ci
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download the Java extensions
+        run: npm run download:plugins
+
+      - name: Use the ${{ inputs.cloud }} Seymour Cloud
+        env:
+          CLOUD: ${{ inputs.cloud }}
+        run: node scripts/set-cloud.mjs "$CLOUD"
+
+      - name: Build the app for production
+        run: npm run build:production
+
+      # Signing is used when its secrets are there (none yet: Windows SmartScreen warns, macOS gets an ad-hoc signed app).
+      - name: Build the installers
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          AZURE_SIGNING_PUBLISHER: ${{ secrets.AZURE_SIGNING_PUBLISHER }}
+          CSC_LINK: ${{ secrets.MAC_CERTIFICATE }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          signing=()
+          if [ "$RUNNER_OS" = Windows ] && [ -n "$AZURE_CLIENT_SECRET" ]; then
+            signing+=(
+              "-c.win.azureSignOptions.endpoint=$AZURE_SIGNING_ENDPOINT"
+              "-c.win.azureSignOptions.codeSigningAccountName=$AZURE_SIGNING_ACCOUNT"
+              "-c.win.azureSignOptions.certificateProfileName=$AZURE_SIGNING_PROFILE"
+              "-c.win.azureSignOptions.publisherName=$AZURE_SIGNING_PUBLISHER"
+            )
+          fi
+          if [ "$RUNNER_OS" = macOS ]; then
+            if [ -z "$CSC_LINK" ]; then
+              unset CSC_LINK CSC_KEY_PASSWORD
+              export CSC_IDENTITY_AUTO_DISCOVERY=false
+              # Ad-hoc signed ("-"): an app with no signature at all is "damaged" on an Apple silicon Mac.
+              signing+=("-c.mac.identity=-")
+            elif [ -n "$APPLE_API_KEY_CONTENT" ]; then
+              export APPLE_API_KEY="$RUNNER_TEMP/apple-api-key.p8"
+              printf '%s' "$APPLE_API_KEY_CONTENT" > "$APPLE_API_KEY"
+              signing+=("-c.mac.notarize=true")
+            fi
+          fi
+          node scripts/stage-app.mjs
+          # From applications/electron: codesign reads the entitlements path from the folder it runs in.
+          cd applications/electron
+          npx electron-builder --publish never ${{ matrix.builder }} "${signing[@]}"
+
+      - name: Check the macOS app's signature
+        if: runner.os == 'macOS'
+        run: |
+          for app in dist/installers/mac*/*.app; do
+            codesign --verify --deep --strict --verbose=2 "$app"
+            codesign --display --verbose=2 "$app" 2>&1 | grep -E '^(Signature|Authority|TeamIdentifier)'
+          done
+
+      # Kept for a day at most (and deleted by the draft job at once): runs here are public, and the files are unreleased.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: installers-${{ runner.os }}-${{ runner.arch }}
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            source/dist/installers/*.exe
+            source/dist/installers/*.dmg
+            source/dist/installers/*.zip
+            source/dist/installers/*.AppImage
+            source/dist/installers/*.deb
+            source/dist/installers/*.blockmap
+
+  draft-release:
+    name: Draft release
+    needs: [check, installers]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      # To delete the run's artifacts once they are on the release.
+      actions: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      PRERELEASE: ${{ needs.check.outputs.prerelease }}
+      VERSION: ${{ inputs.version }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      CLOUD: ${{ inputs.cloud }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: installers
+          merge-multiple: true
+
+      - name: Write the checksums
+        working-directory: installers
+        run: sha256sum -- * > SHA256SUMS.txt
+
+      # The tag marks the commit of this repository that built them; the source commit is in the release's notes. Run again after
+      # a failure, it keeps a tag already on this commit.
+      - name: Tag this commit
+        run: |
+          if existing=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null); then
+            if [ "$existing" != "$GITHUB_SHA" ]; then
+              echo "::error::$TAG already points at $existing, not at $GITHUB_SHA."
+              exit 1
+            fi
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" > /dev/null
+          fi
+
+      - name: Make the draft release
+        run: |
+          notes="Built from seymour-desktop commit $SOURCE_SHA, for the $CLOUD Seymour Cloud. A draft: try the installers, then publish it from seymour-desktop's Publish workflow (CONTRIBUTING.md, Making a release)."
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" installers/* --clobber
+          elif [ "$PRERELEASE" = true ]; then
+            gh release create "$TAG" installers/* --draft --prerelease --verify-tag --title "Seymour $VERSION ($CLOUD)" --notes "$notes"
+          else
+            gh release create "$TAG" installers/* --draft --verify-tag --title "Seymour $VERSION" --notes "$notes"
+          fi
+
+      - name: Delete this run's artifacts
+        if: always()
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[].id' |
+            while read -r id; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id" > /dev/null; done
