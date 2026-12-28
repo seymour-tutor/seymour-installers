@@ -225,7 +225,6 @@ jobs:
             source/dist/installers/*.zip
             source/dist/installers/*.AppImage
             source/dist/installers/*.deb
-            source/dist/installers/*.blockmap
 
   draft-release:
     name: Draft release
